@@ -8,6 +8,8 @@
 #include "../plugins/plugin_manager.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <mutex>
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
@@ -19,6 +21,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <thread>
+#include <vector>
 #include <time.h>
 #include <unistd.h>
 
@@ -31,6 +34,7 @@ namespace {
 
 constexpr char kLogTag[] = "AeraRecorder";
 constexpr char kStorage[] = "/sdcard/AERA/Recordings";
+constexpr char kMirrorFifo[] = "/tmp/aera-aroma-mirror.fifo";
 
 uint64_t NowNs() {
   timespec now{};
@@ -308,6 +312,7 @@ class Service {
   }
 
   void Capture() {
+      std::lock_guard<std::mutex> lock(ipc_mutex_);
     if (state_ != State::kRecording || shared_ == nullptr) return;
     const uint64_t now = NowNs();
     if (now < next_frame_ns_) return;

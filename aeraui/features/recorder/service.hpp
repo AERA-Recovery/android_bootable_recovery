@@ -37,5 +37,6 @@ void Poll();
 void CapturePresentedFrame();
 Snapshot GetSnapshot();
 bool Active();
+const char *MirrorFifoPath();
 
 }  // namespace aeraui::recorder
