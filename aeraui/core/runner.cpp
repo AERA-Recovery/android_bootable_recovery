@@ -8,6 +8,7 @@
 #include "operation_affinity.hpp"
 
 #include <linux/input.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <sched.h>
@@ -19,6 +20,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -274,8 +276,43 @@ void AdjustVolume(Engine& engine, InteractionBoost& performance,
     engine.ShowVolume(hardware.volume);
 }
 
+/* A native installer (AROMA-Next and friends) owns the display while it runs
+ * and reads the very same evdev device we do. Recovery has to keep draining
+ * events - otherwise its queue replays them the moment the installer exits -
+ * but it must not act on them: a tap meant for the installer would otherwise
+ * land on whatever happens to sit underneath, such as Wipe or Format Data.
+ * Cheap /proc scan, cached so the common path stays a comparison. */
+bool InstallerOwnsInput() {
+  static uint64_t checked_at_ms = 0;
+  static bool active = false;
+  const uint64_t now = MonotonicMilliseconds();
+  if (checked_at_ms != 0 && now - checked_at_ms < 250) return active;
+  checked_at_ms = now;
+  active = false;
+  DIR *proc = opendir("/proc");
+  if (proc == nullptr) return false;
+  while (const dirent *entry = readdir(proc)) {
+    if (entry->d_name[0] < '0' || entry->d_name[0] > '9') continue;
+    char path[64];
+    snprintf(path, sizeof(path), "/proc/%s/comm", entry->d_name);
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) continue;
+    char comm[32] = {};
+    const ssize_t count = read(fd, comm, sizeof(comm) - 1);
+    close(fd);
+    if (count <= 0) continue;
+    for (ssize_t i = 0; i < count; ++i) {
+      if (comm[i] == '\n') { comm[i] = '\0'; break; }
+    }
+    if (strncmp(comm, "aroma_", 6) == 0) { active = true; break; }
+  }
+  closedir(proc);
+  return active;
+}
+
 bool HandleEvent(Engine& engine, InteractionBoost& performance,
                  HardwareState& hardware, const input_event& event) {
+  if (InstallerOwnsInput()) return false;
     if (event.type == EV_REL ||
         (event.type == EV_KEY && event.code >= BTN_MOUSE && event.code < BTN_JOYSTICK)) {
         if (hardware.screen_off) return false;
