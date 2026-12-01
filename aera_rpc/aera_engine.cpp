@@ -10,6 +10,7 @@
 #include <vector>
 
 #include <aeraui/backend.hpp>
+#include "../aeraui/features/recorder/service.hpp"
 #include <aeraui/runner.hpp>
 
 #include "../aera_remote/aera_remote.hpp"
@@ -331,6 +332,33 @@ int Execute(const Request &request, EventSink &events) {
   if (op == "status") return Status(events);
   if (op == "storages") {
     events.Data("storages", Volumes(aeraui::RecoveryVolumes("storage"), false));
+    return 0;
+  }
+  if (op == "recorder_start" || op == "recorder.start") {
+    if (!aeraui::recorder::StartAuto())
+      return Fail(events, "recorder_unavailable",
+                  "Recorder is not ready (display or plugin missing)", 3);
+    events.Log("recording requested");
+    return 0;
+  }
+  if (op == "recorder_stop" || op == "recorder.stop") {
+    aeraui::recorder::StopAuto();
+    events.Log("recording stop requested");
+    return 0;
+  }
+  if (op == "recorder_status" || op == "recorder.status") {
+    const auto snapshot = aeraui::recorder::GetSnapshot();
+    Json::Value data(Json::objectValue);
+    data["state"] = static_cast<int>(snapshot.state);
+    data["status"] = snapshot.status;
+    data["path"] = snapshot.path;
+    data["width"] = snapshot.width;
+    data["height"] = snapshot.height;
+    data["fps"] = snapshot.fps;
+    data["frames"] = static_cast<Json::UInt64>(snapshot.frames);
+    data["dropped"] = static_cast<Json::UInt64>(snapshot.dropped);
+    data["elapsed_ms"] = static_cast<Json::UInt64>(snapshot.elapsed_ms);
+    events.Data("recorder", data);
     return 0;
   }
   if (op == "mount") return Mount(request, events, false);

@@ -32,6 +32,10 @@ void SetProfile(uint32_t short_edge, uint32_t fps);
 uint32_t ProfileShortEdge();
 uint32_t ProfileFps();
 bool Start(uint32_t display_width, uint32_t display_height);
+/* Automation: remember the real display size so RPC can start recording. */
+void SetDisplaySize(uint32_t width, uint32_t height);
+bool StartAuto();
+bool StopAuto();
 void Stop();
 void Poll();
 void CapturePresentedFrame();

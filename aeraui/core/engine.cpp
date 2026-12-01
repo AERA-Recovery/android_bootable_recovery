@@ -522,7 +522,14 @@ public:
         aera::rpc::Channel::HandleCancel();
     }
 #endif
+    recorder::SetDisplaySize(
+        static_cast<uint32_t>(lv_display_get_horizontal_resolution(nullptr)),
+        static_cast<uint32_t>(lv_display_get_vertical_resolution(nullptr)));
     recorder::Poll();
+    /* Drive capture from the loop, not only from render flushes: while
+       AROMA-Next owns DRM the UI stops presenting, but the loop keeps ticking
+       and the installer feeds frames through the mirror. Internally throttled. */
+    recorder::CapturePresentedFrame();
     if (fastboot_mode_) PollFastbootTelemetry();
     if (operation_complete_.exchange(false, std::memory_order_acq_rel)) {
       if (operation_visible_ && (suspended_ || (lock_overlay_ && lock_ambient_)))
@@ -3906,8 +3913,10 @@ private:
                               "Adreno rejected the LVGL frame");
         } else {
           self->TrackSubmittedFrame();
-          recorder::CapturePresentedFrame();
         }
+        // Keep the recorder ticking even when recovery cannot present: while
+        // AROMA-Next owns DRM, mirrored frames come from the FIFO instead.
+        recorder::CapturePresentedFrame();
       }
       lv_display_flush_ready(display);
       return;
@@ -3932,8 +3941,10 @@ private:
                               "DRM rejected LVGL scanout buffer %p", pixels);
         } else {
           self->TrackSubmittedFrame();
-          recorder::CapturePresentedFrame();
         }
+        // Same as above: recover frames from the mirror FIFO when recovery's own
+        // scanout is rejected while AROMA-Next holds DRM.
+        recorder::CapturePresentedFrame();
       }
       lv_display_flush_ready(display);
       return;

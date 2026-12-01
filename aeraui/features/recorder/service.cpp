@@ -35,6 +35,14 @@ namespace {
 constexpr char kLogTag[] = "AeraRecorder";
 constexpr char kStorage[] = "/sdcard/AERA/Recordings";
 constexpr char kMirrorFifo[] = "/tmp/aera-aroma-mirror.fifo";
+// Frames are megabytes, so the FIFO only carries a token and the pixels live in
+// this double-buffered file (written by the installer, read here).
+constexpr char kMirrorFrameFile[] = "/tmp/aera-mirror-frame.bin";
+constexpr uint32_t kMirrorTokenMagic = 0x52494D54U;  // "TMIR" (wakeup hint)
+constexpr uint32_t kMirrorHeaderMagic = 0x52494D41U; // "AMIR" (seqlock header)
+constexpr uint32_t kMirrorHeaderVersion = 1U;
+/* magic, version, width, height, stride, seq */
+constexpr off_t kMirrorFrameHeaderBytes = 24;
 
 uint64_t NowNs() {
   timespec now{};
@@ -161,7 +169,25 @@ class Service {
  public:
   ~Service() { ResetRuntime(); }
 
-  bool Start(uint32_t display_width, uint32_t display_height) {
+  /* The UI loop stalls while a zip installer runs, so capture must not depend
+     on it. This thread keeps ticking Capture() independently. */
+  void StartCaptureThread() {
+    if (capture_thread_.joinable()) return;
+    capture_worker_.store(true);
+    capture_thread_ = std::thread([this] {
+      while (capture_worker_.load(std::memory_order_relaxed)) {
+        Capture();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+    });
+  }
+
+  void StopCaptureThread() {
+    capture_worker_.store(false, std::memory_order_relaxed);
+    if (capture_thread_.joinable()) capture_thread_.join();
+  }
+
+bool Start(uint32_t display_width, uint32_t display_height) {
     if (state_ != State::kIdle && state_ != State::kError) return false;
     if (!Installed()) {
       status_ = "Install AERA Recorder from Plugin Manager first.";
@@ -283,6 +309,12 @@ class Service {
       } else if (message.kind == Kind::kStatus) {
         status_ = message.text;
         if (!strcmp(message.text, "Recording")) {
+          ExportMirrorEnv();
+          /* Fresh FIFO per session: a leftover or partially-consumed token
+             would desynchronise the token stream for the whole recording. */
+          CloseMirrorFifo();
+          EnsureMirrorFifo();
+          StartCaptureThread();
           state_ = State::kRecording;
           started_ns_ = NowNs();
           next_frame_ns_ = started_ns_;
@@ -311,7 +343,9 @@ class Service {
       Fail("The MP4 encoder timed out while finalizing.");
   }
 
-  void Capture() {
+  std::mutex ipc_mutex_;
+
+void Capture() {
       std::lock_guard<std::mutex> lock(ipc_mutex_);
     if (state_ != State::kRecording || shared_ == nullptr) return;
     const uint64_t now = NowNs();
@@ -319,46 +353,62 @@ class Service {
     const uint64_t interval = 1000000000ULL / fps_;
     next_frame_ns_ = std::max(next_frame_ns_ + interval, now + interval);
     if (frame_pending_) {
-      ++dropped_;
-      return;
+      /* Do not park capture waiting for an ack: while AROMA-Next owns DRM the
+         encoder worker can be starved for seconds, and stalling here is what
+         left the mirror unread for the whole installer window. */
+      if (now - pending_since_ns_ < 200000000ULL) {
+        ++dropped_;
+        return;
+      }
+      frame_pending_ = false;
     }
     const gr_surface presented = gr_drm_get_presented_surface();
     const auto *source = static_cast<const GRSurface *>(presented);
-    if (!source || !source->data || source->width <= 0 || source->height <= 0 ||
-        source->row_bytes <= 0) {
-      ++dropped_;
-      return;
-    }
+    // Do not bail out when recovery has nothing presented: while AROMA-Next owns
+    // DRM and draws directly, the mirror FIFO is the only source of frames. The
+    // scaling fallback below already null-checks `source`.
     const uint32_t next = sequence_ + 1;
     uint8_t *destination = shared_ +
         static_cast<size_t>(next % kFrameSlots) * frame_bytes_;
-    for (uint32_t y = 0; y < height_; ++y) {
-      const uint32_t sy = static_cast<uint64_t>(y) * source->height / height_;
-      const uint8_t *row = source->data +
-          static_cast<size_t>(sy) * source->row_bytes;
-      uint8_t *out = destination + static_cast<size_t>(y) * width_ * 4U;
-      for (uint32_t x = 0; x < width_; ++x) {
-        const uint32_t sx = static_cast<uint64_t>(x) * source->width / width_;
-        if (source->format == GGL_PIXEL_FORMAT_BGRA_8888) {
-          const uint8_t *pixel = row + static_cast<size_t>(sx) * 4U;
-          out[0] = pixel[2]; out[1] = pixel[1]; out[2] = pixel[0]; out[3] = 255;
-        } else if (source->format == GGL_PIXEL_FORMAT_RGBA_8888 ||
-                   source->format == GGL_PIXEL_FORMAT_RGBX_8888) {
-          const uint8_t *pixel = row + static_cast<size_t>(sx) * 4U;
-          out[0] = pixel[0]; out[1] = pixel[1]; out[2] = pixel[2]; out[3] = 255;
-        } else if (source->format == GGL_PIXEL_FORMAT_RGB_565) {
-          const uint8_t *pixel = row + static_cast<size_t>(sx) * 2U;
-          const uint16_t value = pixel[0] | (static_cast<uint16_t>(pixel[1]) << 8);
-          out[0] = static_cast<uint8_t>(((value >> 11) & 31) * 255 / 31);
-          out[1] = static_cast<uint8_t>(((value >> 5) & 63) * 255 / 63);
-          out[2] = static_cast<uint8_t>((value & 31) * 255 / 31);
-          out[3] = 255;
-        } else {
-          ++dropped_;
-          return;
+    bool got_frame = false;
+    if (TryConsumeMirrorFrame(destination, frame_bytes_)) {
+      got_frame = true;
+    } else if (source && source->data && source->width > 0 && source->height > 0 &&
+               source->row_bytes > 0) {
+      got_frame = true;
+      for (uint32_t y = 0; y < height_; ++y) {
+        const uint32_t sy = static_cast<uint64_t>(y) * source->height / height_;
+        const uint8_t *row = source->data +
+            static_cast<size_t>(sy) * source->row_bytes;
+        uint8_t *out = destination + static_cast<size_t>(y) * width_ * 4U;
+        for (uint32_t x = 0; x < width_; ++x) {
+          const uint32_t sx = static_cast<uint64_t>(x) * source->width / width_;
+          if (source->format == GGL_PIXEL_FORMAT_BGRA_8888) {
+            const uint8_t *pixel = row + static_cast<size_t>(sx) * 4U;
+            out[0] = pixel[2]; out[1] = pixel[1]; out[2] = pixel[0]; out[3] = 255;
+          } else if (source->format == GGL_PIXEL_FORMAT_RGBA_8888 ||
+                     source->format == GGL_PIXEL_FORMAT_RGBX_8888) {
+            const uint8_t *pixel = row + static_cast<size_t>(sx) * 4U;
+            out[0] = pixel[0]; out[1] = pixel[1]; out[2] = pixel[2]; out[3] = 255;
+          } else if (source->format == GGL_PIXEL_FORMAT_RGB_565) {
+            const uint8_t *pixel = row + static_cast<size_t>(sx) * 2U;
+            const uint16_t value = pixel[0] | (static_cast<uint16_t>(pixel[1]) << 8);
+            out[0] = static_cast<uint8_t>(((value >> 11) & 31) * 255 / 31);
+            out[1] = static_cast<uint8_t>(((value >> 5) & 63) * 255 / 63);
+            out[2] = static_cast<uint8_t>((value & 31) * 255 / 31);
+            out[3] = 255;
+          } else {
+            got_frame = false;
+            break;
+          }
+          out += 4;
         }
-        out += 4;
+        if (!got_frame) break;
       }
+    }
+    if (!got_frame) {
+      ++dropped_;
+      return;
     }
     Message message;
     message.kind = Kind::kFrame;
@@ -374,6 +424,7 @@ class Service {
     if (Write(message)) {
       sequence_ = next;
       frame_pending_ = true;
+      pending_since_ns_ = now;
     } else {
       ++dropped_;
     }
@@ -442,6 +493,149 @@ class Service {
     return true;
   }
 
+  void ExportMirrorEnv() const {
+    /* Documented installer contract. The AERA_* names stay for older builds. */
+    setenv("AROMA_MIRROR", kMirrorFrameFile, 1);
+    setenv("AROMA_MIRROR_EVENT", kMirrorFifo, 1);
+    setenv("AROMA_MIRROR_KEEP_PARENT", "1", 1);
+    setenv("AROMA_MIRROR_LOG", "/tmp/aera-aroma-mirror.log", 1);
+    if (width_ && height_) {
+      char size[32];
+      snprintf(size, sizeof(size), "%ux%u", width_, height_);
+      setenv("AROMA_MIRROR_SIZE", size, 1);
+    }
+    setenv("AERA_RECORDER_MIRROR_FIFO", kMirrorFifo, 1);
+    char w_buf[16];
+    char h_buf[16];
+    snprintf(w_buf, sizeof(w_buf), "%u", width_);
+    snprintf(h_buf, sizeof(h_buf), "%u", height_);
+    setenv("AERA_RECORDER_WIDTH", w_buf, 1);
+    setenv("AERA_RECORDER_HEIGHT", h_buf, 1);
+    __android_log_print(ANDROID_LOG_INFO, "AERA_MIRROR", "mirror_env: fifo=%s w=%s h=%s", kMirrorFifo, w_buf, h_buf);
+  }
+
+  void EnsureMirrorFifo() {
+    if (mirror_fd_ >= 0) return;
+    struct stat st{};
+    if (lstat(kMirrorFifo, &st) == 0) {
+      if (!S_ISFIFO(st.st_mode)) {
+        unlink(kMirrorFifo);
+      }
+    } else if (errno == ENOENT) {
+      if (mkfifo(kMirrorFifo, 0666) != 0 && errno != EEXIST) {
+        return;
+      }
+    }
+    mirror_fd_ = open(kMirrorFifo, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+    mirror_offset_ = 0;
+  }
+
+  void EnsureMirrorFrameFile(size_t expected_bytes) {
+    if (mirror_frame_fd_ >= 0 && mirror_frame_bytes_ == expected_bytes) return;
+    if (mirror_frame_fd_ >= 0) {
+      close(mirror_frame_fd_);
+      mirror_frame_fd_ = -1;
+    }
+    mirror_frame_bytes_ = 0;
+    const int fd = open(kMirrorFrameFile, O_RDWR | O_CLOEXEC);
+    if (fd < 0) return;
+    struct stat info{};
+    if (fstat(fd, &info) != 0 ||
+        static_cast<uint64_t>(info.st_size) < static_cast<uint64_t>(kMirrorFrameHeaderBytes) + expected_bytes) {
+      close(fd);
+      return;
+    }
+    mirror_frame_fd_ = fd;
+    mirror_frame_bytes_ = expected_bytes;
+  }
+
+  void CloseMirrorFifo() {
+    if (mirror_fd_ >= 0) {
+      close(mirror_fd_);
+      mirror_fd_ = -1;
+    }
+    if (mirror_frame_fd_ >= 0) {
+      close(mirror_frame_fd_);
+      mirror_frame_fd_ = -1;
+    }
+    mirror_frame_bytes_ = 0;
+    mirror_token_ = {};
+    mirror_token_offset_ = 0;
+    mirror_staging_.clear();
+    mirror_offset_ = 0;
+    unlink(kMirrorFifo);
+  }
+
+  void MirrorProbe(const char *reason) {
+    static uint32_t tick = 0;
+    (void) reason;
+    if ((tick++ % 600U) != 0U) return;
+    __android_log_print(ANDROID_LOG_INFO, "AERA_MIRROR",
+                        "probe[%s] fifo=%d ffd=%d fbytes=%zu token=%zu/%zu magic=%08x",
+                        reason, mirror_fd_, mirror_frame_fd_, mirror_frame_bytes_,
+                        mirror_token_offset_, sizeof(mirror_token_), mirror_token_.magic);
+  }
+
+  bool TryConsumeMirrorFrame(uint8_t *destination, size_t expected_bytes) {
+    if (expected_bytes == 0 || destination == nullptr) return false;
+    EnsureMirrorFifo();
+    EnsureMirrorFrameFile(expected_bytes);
+    if (mirror_fd_ < 0 || mirror_frame_fd_ < 0 ||
+        mirror_frame_bytes_ != expected_bytes) {
+      MirrorProbe("no-channel");
+      return false;
+    }
+    /* Tokens are only wakeup hints now; drain them so the pipe never fills. */
+    {
+      MirrorToken scratch;
+      while (read(mirror_fd_, &scratch, sizeof(scratch)) > 0) {}
+    }
+    /* Seqlock: header carries an even sequence when the frame is stable. */
+    struct MirrorHeader {
+      uint32_t magic;
+      uint32_t version;
+      uint32_t width;
+      uint32_t height;
+      uint32_t stride;
+      uint32_t seq;
+    } first{}, second{};
+    if (pread(mirror_frame_fd_, &first, sizeof(first), 0) !=
+            static_cast<ssize_t>(sizeof(first)) ||
+        first.magic != kMirrorHeaderMagic ||
+        first.version != kMirrorHeaderVersion ||
+        first.width * 4U != first.stride ||
+        static_cast<size_t>(first.stride) * first.height != expected_bytes ||
+        (first.seq & 1U) != 0U) {
+      MirrorProbe("header-busy");
+      return false;
+    }
+    size_t done = 0;
+    while (done < expected_bytes) {
+      const ssize_t n = pread(mirror_frame_fd_, destination + done,
+                              expected_bytes - done,
+                              kMirrorFrameHeaderBytes + static_cast<off_t>(done));
+      if (n > 0) {
+        done += static_cast<size_t>(n);
+        continue;
+      }
+      if (n < 0 && errno == EINTR) continue;
+      MirrorProbe("pread");
+      return false;
+    }
+    if (pread(mirror_frame_fd_, &second, sizeof(second), 0) !=
+            static_cast<ssize_t>(sizeof(second)) ||
+        second.seq != first.seq) {
+      MirrorProbe("torn");
+      return false;
+    }
+    static uint32_t ok = 0;
+    if ((ok++ % 60U) == 0U) {
+      __android_log_print(ANDROID_LOG_INFO, "AERA_MIRROR", "frame-ok seq=%u bytes=%zu",
+                          first.seq / 2U, expected_bytes);
+    }
+    return true;
+  }
+
   bool Write(const Message &message) {
     return control_ >= 0 &&
         send(control_, &message, sizeof(message), MSG_DONTWAIT | MSG_NOSIGNAL) ==
@@ -449,6 +643,8 @@ class Service {
   }
 
   void CloseChannel() {
+    StopCaptureThread();
+    CloseMirrorFifo();
     if (control_ >= 0) close(control_);
     control_ = -1;
     if (shared_) munmap(shared_, shared_bytes_);
@@ -510,7 +706,20 @@ class Service {
   uint64_t started_ns_ = 0;
   uint64_t next_frame_ns_ = 0;
   uint64_t finalizing_since_ns_ = 0;
+  int mirror_fd_ = -1;
+  int mirror_frame_fd_ = -1;
+  size_t mirror_frame_bytes_ = 0;
+  struct MirrorToken {
+    uint32_t magic;
+    uint32_t seq;
+  } mirror_token_{};
+  size_t mirror_token_offset_ = 0;
+  std::vector<uint8_t> mirror_staging_;
+  size_t mirror_offset_ = 0;
   bool frame_pending_ = false;
+  uint64_t pending_since_ns_ = 0;
+  std::thread capture_thread_;
+  std::atomic<bool> capture_worker_{false};
 };
 
 Service &Instance() {
@@ -522,6 +731,26 @@ Service &Instance() {
 
 bool Installed() {
   return web::PluginRuntimeInstalled("recorder", "app-runtime", "recorder");
+}
+
+namespace {
+uint32_t g_display_width = 0;
+uint32_t g_display_height = 0;
+}  // namespace
+
+void SetDisplaySize(uint32_t width, uint32_t height) {
+  if (width > 0) g_display_width = width;
+  if (height > 0) g_display_height = height;
+}
+
+bool StartAuto() {
+  if (g_display_width == 0 || g_display_height == 0) return false;
+  return Instance().Start(g_display_width, g_display_height);
+}
+
+bool StopAuto() {
+  Instance().Stop();
+  return true;
 }
 void SetProfile(uint32_t short_edge, uint32_t fps) {
   Instance().SetProfile(short_edge, fps);
