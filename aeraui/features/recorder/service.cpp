@@ -561,7 +561,7 @@ void Capture() {
     mirror_frame_bytes_ = 0;
     mirror_token_ = {};
     mirror_token_offset_ = 0;
-    mirror_staging_.clear();
+    ForgetMirrorFrame();
     mirror_offset_ = 0;
     unlink(kMirrorFifo);
   }
@@ -575,6 +575,27 @@ void Capture() {
                         reason, mirror_fd_, mirror_frame_fd_, mirror_frame_bytes_,
                         mirror_token_offset_, sizeof(mirror_token_), mirror_token_.magic);
   }
+
+  /* A frame is ~4.4 MB and the installer redraws continuously, so the reader
+   * will sometimes arrive while a write is in flight (odd seq) or have its read
+   * invalidated by a newer one. Falling back to the recovery surface at that
+   * moment shows recovery UI in the middle of an installer recording, so keep
+   * the last complete mirrored frame and repeat it instead. Only an invalid
+   * header - the installer zeroes it on release - discards the cache. */
+  bool ServeCachedMirrorFrame(uint8_t *destination, size_t expected_bytes) {
+    if (mirror_staging_.size() != expected_bytes) return false;
+    memcpy(destination, mirror_staging_.data(), expected_bytes);
+    return true;
+  }
+
+  void RememberMirrorFrame(const uint8_t *source, size_t bytes) {
+    if (mirror_staging_.size() != bytes) {
+      mirror_staging_.resize(bytes);
+    }
+    memcpy(mirror_staging_.data(), source, bytes);
+  }
+
+  void ForgetMirrorFrame() { mirror_staging_.clear(); }
 
   bool TryConsumeMirrorFrame(uint8_t *destination, size_t expected_bytes) {
     if (expected_bytes == 0 || destination == nullptr) return false;
@@ -599,15 +620,25 @@ void Capture() {
       uint32_t stride;
       uint32_t seq;
     } first{}, second{};
-    if (pread(mirror_frame_fd_, &first, sizeof(first), 0) !=
-            static_cast<ssize_t>(sizeof(first)) ||
-        first.magic != kMirrorHeaderMagic ||
+    const ssize_t header_bytes =
+        pread(mirror_frame_fd_, &first, sizeof(first), 0);
+    if (header_bytes != static_cast<ssize_t>(sizeof(first))) {
+      MirrorProbe("header-short");
+      return ServeCachedMirrorFrame(destination, expected_bytes);
+    }
+    if (first.magic != kMirrorHeaderMagic ||
         first.version != kMirrorHeaderVersion ||
         first.width * 4U != first.stride ||
-        static_cast<size_t>(first.stride) * first.height != expected_bytes ||
-        (first.seq & 1U) != 0U) {
-      MirrorProbe("header-busy");
+        static_cast<size_t>(first.stride) * first.height != expected_bytes) {
+      /* Closed (zeroed header) or republished at another size: the cached
+         frame is stale, and recovery's own surface is the right fallback. */
+      ForgetMirrorFrame();
+      MirrorProbe("closed");
       return false;
+    }
+    if ((first.seq & 1U) != 0U) {
+      MirrorProbe("header-busy");
+      return ServeCachedMirrorFrame(destination, expected_bytes);
     }
     size_t done = 0;
     while (done < expected_bytes) {
@@ -620,14 +651,16 @@ void Capture() {
       }
       if (n < 0 && errno == EINTR) continue;
       MirrorProbe("pread");
-      return false;
+      return ServeCachedMirrorFrame(destination, expected_bytes);
     }
     if (pread(mirror_frame_fd_, &second, sizeof(second), 0) !=
             static_cast<ssize_t>(sizeof(second)) ||
         second.seq != first.seq) {
       MirrorProbe("torn");
-      return false;
+      return ServeCachedMirrorFrame(destination, expected_bytes);
     }
+
+    RememberMirrorFrame(destination, expected_bytes);
     static uint32_t ok = 0;
     if ((ok++ % 60U) == 0U) {
       __android_log_print(ANDROID_LOG_INFO, "AERA_MIRROR", "frame-ok seq=%u bytes=%zu",
