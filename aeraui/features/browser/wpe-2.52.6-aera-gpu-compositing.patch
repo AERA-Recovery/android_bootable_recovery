@@ -1,9 +1,10 @@
 --- a/Source/WebKit/UIProcess/wpe/WebPreferencesWPE.cpp
 +++ b/Source/WebKit/UIProcess/wpe/WebPreferencesWPE.cpp
-@@ -25,20 +25,10 @@
+@@ -25,19 +25,21 @@
  #include "config.h"
  #include "WebPreferences.h"
--#include <unistd.h>
+ #include <unistd.h>
++#include <cstdlib>
  
  namespace WebKit {
  
@@ -12,37 +13,43 @@
 -    if (getuid() == 99090) {
 -        // Aera recovery uses Cairo snapshots into its fixed SHM bridge. This
 -        // avoids Mesa/EGL and any GPU device access in the browser jail.
--        setAcceleratedCompositingEnabled(false);
--        setForceCompositingMode(false);
--        setThreadedScrollingEnabled(false);
--        return;
--    }
++    const char* software = getenv("AERA_BROWSER_SOFTWARE");
++    if (getuid() == 99090 && ((software && software[0] == '1') || access("/dev/kgsl-3d0", R_OK | W_OK) != 0)) {
++        // Non-Adreno devices and unsupported GPUs fall back to AERA's Cairo
++        // snapshot bridge instead of aborting on Mesa/Turnip EGL init.
+         setAcceleratedCompositingEnabled(false);
+         setForceCompositingMode(false);
+         setThreadedScrollingEnabled(false);
+         return;
+     }
      setAcceleratedCompositingEnabled(true);
      setForceCompositingMode(true);
      setThreadedScrollingEnabled(true);
 --- a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/DrawingAreaCoordinatedGraphics.cpp
 +++ b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/DrawingAreaCoordinatedGraphics.cpp
-@@ -267,8 +267,6 @@ bool DrawingAreaCoordinatedGraphics::enterAcceleratedCompositingModeIfNeeded()
+@@ -267,8 +267,9 @@ bool DrawingAreaCoordinatedGraphics::enterAcceleratedCompositingModeIfNeeded()
      ASSERT(!m_layerTreeHost);
      if (!m_alwaysUseCompositing) {
  #if PLATFORM(WPE)
 -        if (getuid() == 99090)
--            return false;
++        const char* software = getenv("AERA_BROWSER_SOFTWARE");
++        if (getuid() == 99090 && ((software && software[0] == '1') || access("/dev/kgsl-3d0", R_OK | W_OK) != 0))
+             return false;
          m_nonCompositedFrameRenderer = NonCompositedFrameRenderer::create(m_webPage);
  #endif
          return false;
 --- a/Source/WebKit/WebProcess/glib/WebProcessGLib.cpp
 +++ b/Source/WebKit/WebProcess/glib/WebProcessGLib.cpp
-@@ -223,8 +223,7 @@ void WebProcess::platformInitializeWebProcess(WebProcessCreationParameters&& par
+@@ -223,7 +223,8 @@ void WebProcess::platformInitializeWebProcess(WebProcessCreationParameters&& par
              initializePlatformDisplayIfNeeded();
      }
  #else
 -    if (getuid() != 99090)
--        initializePlatformDisplayIfNeeded();
-+    initializePlatformDisplayIfNeeded();
++    const char* software = getenv("AERA_BROWSER_SOFTWARE");
++    if (getuid() != 99090 || ((!software || software[0] != '1') && access("/dev/kgsl-3d0", R_OK | W_OK) == 0))
+         initializePlatformDisplayIfNeeded();
  #endif
  #endif
-
 --- a/Source/WebKit/WPEPlatform/wpe/headless/WPEViewHeadless.cpp
 +++ b/Source/WebKit/WPEPlatform/wpe/headless/WPEViewHeadless.cpp
 @@ -107,7 +107,9 @@ static gboolean wpeViewHeadlessRenderBuffer(WPEView* view, WPEBuffer* buffer, co
