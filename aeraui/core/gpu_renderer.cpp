@@ -23,9 +23,34 @@ namespace aeraui {
 namespace {
 
 constexpr char kLogTag[] = "AeraGpu";
-constexpr char kEglDriver[] = "/vendor/lib64/egl/libEGL_adreno.so";
-constexpr char kGlesDriver[] = "/vendor/lib64/egl/libGLESv2_adreno.so";
 constexpr char kNativeWindowLibrary[] = "/vendor/lib64/libnativewindow.so";
+
+struct VendorDriver {
+  const char* name;
+  const char* egl_path;
+  const char* gles_path;
+};
+
+constexpr VendorDriver kVendorDrivers[] = {
+    // Qualcomm Adreno (split vendor libraries)
+    {"Adreno", "/vendor/lib64/egl/libEGL_adreno.so",
+     "/vendor/lib64/egl/libGLESv2_adreno.so"},
+    // ARM Mali monolithic driver (Google Tensor, MediaTek, Exynos)
+    {"Mali", "/vendor/lib64/egl/libGLES_mali.so",
+     "/vendor/lib64/egl/libGLES_mali.so"},
+    // ARM Mali split vendor libraries
+    {"Mali", "/vendor/lib64/egl/libEGL_mali.so",
+     "/vendor/lib64/egl/libGLESv2_mali.so"},
+    // Samsung Xclipse (AMD RDNA)
+    {"Samsung", "/vendor/lib64/egl/libEGL_samsung.so",
+     "/vendor/lib64/egl/libGLESv2_samsung.so"},
+    // Imagination PowerVR
+    {"PowerVR", "/vendor/lib64/egl/libEGL_POWERVR_ROGUE.so",
+     "/vendor/lib64/egl/libGLESv2_POWERVR_ROGUE.so"},
+    // Generic vendor EGL/GLES libraries
+    {"generic", "/vendor/lib64/egl/libEGL.so",
+     "/vendor/lib64/egl/libGLESv2.so"},
+};
 constexpr uint32_t Fourcc(char a, char b, char c, char d) {
   return static_cast<uint32_t>(a) | (static_cast<uint32_t>(b) << 8) |
          (static_cast<uint32_t>(c) << 16) | (static_cast<uint32_t>(d) << 24);
@@ -115,17 +140,37 @@ bool GpuRenderer::Initialize(int32_t width, int32_t height) {
   width_ = width;
   height_ = height;
 
-  egl_library_ = dlopen(kEglDriver, RTLD_NOW | RTLD_GLOBAL);
-  if (egl_library_ == nullptr) {
-    __android_log_print(ANDROID_LOG_WARN, kLogTag,
-                        "Adreno EGL unavailable: %s", dlerror());
-    return false;
+  const VendorDriver* selected_driver = nullptr;
+  for (const auto& candidate : kVendorDrivers) {
+    if (access(candidate.egl_path, R_OK) != 0 ||
+        access(candidate.gles_path, R_OK) != 0) {
+      continue;
+    }
+    void* egl = dlopen(candidate.egl_path, RTLD_NOW | RTLD_GLOBAL);
+    if (egl == nullptr) {
+      __android_log_print(ANDROID_LOG_WARN, kLogTag,
+                          "%s EGL unavailable (%s): %s", candidate.name,
+                          candidate.egl_path, dlerror());
+      continue;
+    }
+    void* gles = std::strcmp(candidate.egl_path, candidate.gles_path) == 0
+                     ? egl
+                     : dlopen(candidate.gles_path, RTLD_NOW | RTLD_GLOBAL);
+    if (gles == nullptr) {
+      __android_log_print(ANDROID_LOG_WARN, kLogTag,
+                          "%s GLES unavailable (%s): %s", candidate.name,
+                          candidate.gles_path, dlerror());
+      dlclose(egl);
+      continue;
+    }
+    egl_library_ = egl;
+    gles_library_ = gles;
+    selected_driver = &candidate;
+    break;
   }
-  gles_library_ = dlopen(kGlesDriver, RTLD_NOW | RTLD_GLOBAL);
-  if (gles_library_ == nullptr) {
+  if (selected_driver == nullptr) {
     __android_log_print(ANDROID_LOG_WARN, kLogTag,
-                        "Adreno GLES unavailable: %s", dlerror());
-    Shutdown();
+                        "no compatible vendor EGL/GLES driver found");
     return false;
   }
   nativewindow_library_ = dlopen(kNativeWindowLibrary, RTLD_NOW | RTLD_GLOBAL);
@@ -153,7 +198,8 @@ bool GpuRenderer::Initialize(int32_t width, int32_t height) {
       !LoadBootstrap(egl_library_, "eglGetProcAddress", &get_proc_address) ||
       !LoadBootstrap(egl_library_, "eglTerminate", &terminate)) {
     __android_log_print(ANDROID_LOG_WARN, kLogTag,
-                        "Adreno EGL bootstrap is incomplete");
+                        "%s EGL bootstrap is incomplete",
+                        selected_driver->name);
     Shutdown();
     return false;
   }
@@ -194,7 +240,8 @@ bool GpuRenderer::Initialize(int32_t width, int32_t height) {
   if (!eglChooseConfig(display, config_attributes, &config, 1, &config_count) ||
       config_count != 1) {
     __android_log_print(ANDROID_LOG_WARN, kLogTag,
-                        "no compatible Adreno pbuffer config");
+                        "no compatible %s pbuffer config",
+                        selected_driver->name);
     Shutdown();
     return false;
   }
@@ -212,7 +259,8 @@ bool GpuRenderer::Initialize(int32_t width, int32_t height) {
   if (surface == EGL_NO_SURFACE || context == EGL_NO_CONTEXT ||
       !eglMakeCurrent(display, surface, surface, context)) {
     __android_log_print(ANDROID_LOG_WARN, kLogTag,
-                        "Adreno context creation failed: %#x", eglGetError());
+                        "%s context creation failed: %#x",
+                        selected_driver->name, eglGetError());
     egl_surface_ = surface;
     egl_context_ = context;
     Shutdown();
@@ -239,7 +287,8 @@ bool GpuRenderer::Initialize(int32_t width, int32_t height) {
       eglCreateImageKHR == nullptr || eglDestroyImageKHR == nullptr ||
       image_target == nullptr) {
     __android_log_print(ANDROID_LOG_WARN, kLogTag,
-                        "Adreno native-buffer image import is unavailable");
+                        "%s native-buffer image import is unavailable",
+                        selected_driver->name);
     Shutdown();
     return false;
   }
@@ -481,7 +530,7 @@ void GpuRenderer::Shutdown() {
       release_buffer(hardware_buffers_[i]);
     hardware_buffers_[i] = nullptr;
   }
-  if (gles_library_ != nullptr)
+  if (gles_library_ != nullptr && gles_library_ != egl_library_)
     dlclose(gles_library_);
   if (egl_library_ != nullptr)
     dlclose(egl_library_);
