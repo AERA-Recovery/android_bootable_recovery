@@ -30,8 +30,19 @@ struct AERADisplay { WPEDisplay parent; Session *session = nullptr; };
 struct AERADisplayClass { WPEDisplayClass parent; };
 G_DEFINE_TYPE(AERADisplay, aera_display, WPE_TYPE_DISPLAY)
 static void aera_display_init(AERADisplay *display) { display->session = nullptr; }
+static bool SoftwareFallbackRequested() {
+  const char *software = getenv("AERA_BROWSER_SOFTWARE");
+  return (software && software[0] == '1') ||
+         access("/dev/kgsl-3d0", R_OK | W_OK) != 0;
+}
 static gpointer GetEGLDisplay(WPEDisplay *, GError **error) {
+  if (SoftwareFallbackRequested()) {
+    g_set_error_literal(error, WPE_EGL_ERROR, WPE_EGL_ERROR_NOT_AVAILABLE,
+                        "Software rendering active; surfaceless EGL disabled");
+    return nullptr;
+  }
   if (!epoxy_has_egl_extension(nullptr, "EGL_MESA_platform_surfaceless")) {
+    setenv("AERA_BROWSER_SOFTWARE", "1", 1);
     g_set_error_literal(error, WPE_EGL_ERROR, WPE_EGL_ERROR_NOT_AVAILABLE,
                         "Mesa surfaceless EGL is unavailable");
     return nullptr;
@@ -43,9 +54,12 @@ static gpointer GetEGLDisplay(WPEDisplay *, GError **error) {
   else if (epoxy_has_egl_extension(nullptr, "EGL_KHR_platform_base"))
     display = eglGetPlatformDisplay(EGL_PLATFORM_SURFACELESS_MESA,
                                     EGL_DEFAULT_DISPLAY, nullptr);
-  if (display != EGL_NO_DISPLAY) return display;
+  EGLint major = 0, minor = 0;
+  if (display != EGL_NO_DISPLAY && eglInitialize(display, &major, &minor))
+    return display;
+  setenv("AERA_BROWSER_SOFTWARE", "1", 1);
   g_set_error_literal(error, WPE_EGL_ERROR, WPE_EGL_ERROR_NOT_AVAILABLE,
-                      "Failed to create the surfaceless EGL display");
+                      "Failed to initialize the surfaceless EGL display");
   return nullptr;
 }
 static void aera_display_class_init(AERADisplayClass *klass) {
@@ -476,6 +490,18 @@ int main(int argc, char **argv) {
   auto *display = WPE_DISPLAY(aera_display);
   GError *error = nullptr;
   if (!wpe_display_connect(display, &error)) { fprintf(stderr, "Browser display: %s\n", error ? error->message : "failed"); return 78; }
+  // Probe surfaceless EGL before WebKit spawns WebKitWebProcess so non-Adreno
+  // devices and unsupported Turnip GPUs inherit AERA_BROWSER_SOFTWARE=1 and
+  // fall back to Cairo snapshots instead of aborting on EGL_NOT_INITIALIZED.
+  GError *egl_error = nullptr;
+  if (!wpe_display_get_egl_display(display, &egl_error)) {
+    setenv("AERA_BROWSER_SOFTWARE", "1", 1);
+    if (egl_error) {
+      fprintf(stderr, "Browser GPU unavailable (%s); using Cairo software rendering.\n",
+              egl_error->message);
+      g_clear_error(&egl_error);
+    }
+  }
   auto *settings = webkit_settings_new_with_settings("enable-developer-extras", FALSE,
       "enable-javascript", TRUE, "enable-webgl", FALSE,
       "enable-smooth-scrolling", TRUE,
