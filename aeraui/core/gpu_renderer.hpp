@@ -14,7 +14,7 @@ struct AHardwareBuffer;
 
 namespace aeraui {
 
-// Owns the recovery-local Adreno EGL context and imports minui's two DRM
+// Owns the recovery-local vendor EGL context and imports minui's two DRM
 // scanout buffers. Nothing is linked against the vendor driver: every entry
 // point is resolved at runtime so the software renderer remains bootable.
 class GpuRenderer final {
