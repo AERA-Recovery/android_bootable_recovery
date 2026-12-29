@@ -315,15 +315,21 @@ bool GpuRenderer::Initialize(int32_t width, int32_t height) {
     // Register the already-imported EGL allocation with KMS. Qualcomm EGL
     // returns EGL_BAD_ACCESS if DRM claims the dma-buf before EGLImage owns it.
     GRDrmBufferInfo info{};
-    info.dma_buf_fd = handle->data[0];
     info.width = static_cast<int>(actual.width);
     info.height = static_cast<int>(actual.height);
     info.pitch = static_cast<int>(actual.stride * 4U);
     info.drm_format = kDrmFormatAbgr8888;
-    if (import_scanout(&info, &scanouts_[i]) != 0) {
+    int import_rc = -1;
+    for (int fd_index = 0; fd_index < handle->numFds; ++fd_index) {
+      info.dma_buf_fd = handle->data[fd_index];
+      import_rc = import_scanout(&info, &scanouts_[i]);
+      if (import_rc == 0) break;
+    }
+    if (import_rc != 0) {
       __android_log_print(ANDROID_LOG_WARN, kLogTag,
-                          "DRM rejected native scanout %u (%ux%u stride %u)",
-                          i, actual.width, actual.height, actual.stride);
+                          "DRM rejected native scanout %u (%ux%u stride %u, fds %d, rc %d)",
+                          i, actual.width, actual.height, actual.stride,
+                          handle->numFds, import_rc);
       Shutdown();
       return false;
     }
